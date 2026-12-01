@@ -33,8 +33,9 @@ TEMP_POINTS = {
 POINTS = {**WIND_POINTS, **TEMP_POINTS}
 
 
-def _get(url: str, params: dict | None = None, tries: int = 4) -> requests.Response | None:
-    """GET med omförsök. Returnerar None vid 404."""
+def _get(url: str, params: dict | None = None, tries: int = 6) -> requests.Response | None:
+    """GET med omförsök och växande väntetid (2, 4, 8, 16, 32 s). Returnerar None vid 404."""
+    last = ""
     for i in range(tries):
         try:
             r = requests.get(url, params=params, headers=UA, timeout=60)
@@ -42,10 +43,13 @@ def _get(url: str, params: dict | None = None, tries: int = 4) -> requests.Respo
                 return None
             if r.status_code == 200:
                 return r
-        except requests.RequestException:
-            pass
-        time.sleep(2 ** i)
-    raise RuntimeError(f"Kunde inte hämta {url}")
+            last = f"HTTP {r.status_code}: {r.text[:200]}"
+        except requests.RequestException as e:
+            last = f"{type(e).__name__}: {e}"
+        print(f"Försök {i + 1}/{tries} mot {url} misslyckades ({last})", flush=True)
+        if i < tries - 1:
+            time.sleep(min(2 ** (i + 1), 60))
+    raise RuntimeError(f"Kunde inte hämta {url} ({last})")
 
 
 # ---------------------------------------------------------------- priser
@@ -138,6 +142,28 @@ def fetch_weather_forecast() -> pd.DataFrame:
     return parse_weather(r.json())
 
 
+FORECAST_MAX_AGE_DAYS = 3  # så gammal väderprognos får användas om Open-Meteo inte svarar
+
+
+def latest_forecast(path: Path, today: dt.date) -> pd.DataFrame:
+    """Hämtar väderprognosen och sparar en kopia. Om Open-Meteo inte svarar används
+    den senast sparade prognosen, så länge den är högst FORECAST_MAX_AGE_DAYS dagar gammal."""
+    try:
+        fc = fetch_weather_forecast()
+    except RuntimeError as e:
+        if not path.exists():
+            raise
+        fc = load_weather(path)
+        made = min(fc.index.get_level_values(0)) + dt.timedelta(days=14)  # past_days=14
+        if (today - made).days > FORECAST_MAX_AGE_DAYS:
+            raise RuntimeError(f"{e}; sparad väderprognos från {made} är för gammal") from e
+        print(f"VARNING: {e}. Använder sparad väderprognos från {made}.", flush=True)
+        return fc
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fc.round(1).to_csv(path)
+    return fc
+
+
 def update_weather(path: Path, today: dt.date | None = None) -> pd.DataFrame:
     """Historik från arkivet (cachas) + de senaste dagarna och prognosen från prognos-API:t."""
     today = today or dt.date.today()
@@ -152,7 +178,7 @@ def update_weather(path: Path, today: dt.date | None = None) -> pd.DataFrame:
         hist = hist[~hist.index.duplicated(keep="last")].sort_index()
         path.parent.mkdir(parents=True, exist_ok=True)
         hist.round(1).to_csv(path)
-    fc = fetch_weather_forecast()
+    fc = latest_forecast(path.with_name("weather_latest_forecast.csv"), today)
     allw = pd.concat([hist, fc]) if hist is not None else fc
     return allw[~allw.index.duplicated(keep="last")].sort_index()
 

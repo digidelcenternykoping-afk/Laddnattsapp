@@ -139,3 +139,28 @@ def test_backtest_with_forecast_weather():
     m = nights.mean(numeric_only=True)
     assert len(nights) > 100
     assert m["facit"] <= m["modell"] < m["slump"]
+
+
+def _fake_forecast(first_day):
+    idx = pd.MultiIndex.from_product(
+        [[first_day + dt.timedelta(days=i) for i in range(30)], range(24)], names=["date", "hour"])
+    return pd.DataFrame({c: 5.0 for c in sources.POINTS}, index=idx)
+
+
+def test_weather_forecast_falls_back_to_saved_copy(tmp_path, monkeypatch):
+    path = tmp_path / "weather_latest_forecast.csv"
+    today = dt.date(2026, 12, 1)
+    monkeypatch.setattr(sources, "fetch_weather_forecast", lambda: _fake_forecast(today - dt.timedelta(days=14)))
+    ok = sources.latest_forecast(path, today)
+    assert path.exists()
+
+    def down():
+        raise RuntimeError("Kunde inte hämta")
+    monkeypatch.setattr(sources, "fetch_weather_forecast", down)
+    fb = sources.latest_forecast(path, today + dt.timedelta(days=1))
+    assert len(fb) == len(ok)
+    try:
+        sources.latest_forecast(path, today + dt.timedelta(days=5))
+        assert False, "för gammal prognos ska inte användas"
+    except RuntimeError:
+        pass
