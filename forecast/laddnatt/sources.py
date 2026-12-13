@@ -1,4 +1,5 @@
-"""Datahämtning: spotpriser (elprisetjustnu.se) och väder (Open-Meteo).
+"""Datahämtning: spotpriser (elprisetjustnu.se), väder (Open-Meteo), svensk
+kärnkraftsproduktion (Energy-Charts) och norska vattenmagasin (NVE).
 
 Allt cachas som CSV i data/ så att den dagliga körningen bara hämtar nya dagar.
 """
@@ -35,7 +36,7 @@ POINTS = {**WIND_POINTS, **TEMP_POINTS}
 
 def _get(url: str, params: dict | None = None, tries: int = 6) -> requests.Response | None:
     """GET med omförsök och växande väntetid (2, 4, 8, 16, 32 s). Returnerar None vid 404."""
-    last = ""
+    last = "inget svar"
     for i in range(tries):
         try:
             r = requests.get(url, params=params, headers=UA, timeout=60)
@@ -44,7 +45,11 @@ def _get(url: str, params: dict | None = None, tries: int = 6) -> requests.Respo
             if r.status_code == 200:
                 return r
             last = f"HTTP {r.status_code}: {r.text[:200]}"
-        except requests.RequestException as e:
+            if r.status_code == 429:  # för många anrop: vänta så länge tjänsten ber om
+                print(f"Försök {i + 1}/{tries} mot {url}: för många anrop, väntar", flush=True)
+                time.sleep(min(int(r.headers.get("Retry-After", "30") or 30), 120))
+                continue
+        except (requests.RequestException, ValueError) as e:
             last = f"{type(e).__name__}: {e}"
         print(f"Försök {i + 1}/{tries} mot {url} misslyckades ({last})", flush=True)
         if i < tries - 1:
@@ -164,8 +169,10 @@ def latest_forecast(path: Path, today: dt.date) -> pd.DataFrame:
     return fc
 
 
-def update_weather(path: Path, today: dt.date | None = None) -> pd.DataFrame:
-    """Historik från arkivet (cachas) + de senaste dagarna och prognosen från prognos-API:t."""
+def update_weather(path: Path, today: dt.date | None = None, forecast: bool = True) -> pd.DataFrame:
+    """Historik från arkivet (cachas) + de senaste dagarna och prognosen från prognos-API:t.
+
+    forecast=False hoppar över prognos-API:t (testet mot historik klarar sig utan)."""
     today = today or dt.date.today()
     hist = load_weather(path) if path.exists() else None
     start = FIRST_PRICE_DATE - dt.timedelta(days=10)
@@ -178,6 +185,8 @@ def update_weather(path: Path, today: dt.date | None = None) -> pd.DataFrame:
         hist = hist[~hist.index.duplicated(keep="last")].sort_index()
         path.parent.mkdir(parents=True, exist_ok=True)
         hist.round(1).to_csv(path)
+    if not forecast:
+        return hist
     fc = latest_forecast(path.with_name("weather_latest_forecast.csv"), today)
     allw = pd.concat([hist, fc]) if hist is not None else fc
     return allw[~allw.index.duplicated(keep="last")].sort_index()
@@ -243,3 +252,159 @@ def update_forecast_weather(path: Path, today: dt.date | None = None) -> pd.Data
     path.parent.mkdir(parents=True, exist_ok=True)
     out.round(1).to_csv(path)
     return out
+
+
+# ---------------------------------------------------------------- kärnkraft
+
+NUCLEAR_URL = "https://api.energy-charts.info/public_power"
+NUCLEAR_START = dt.date(2022, 10, 1)
+NUCLEAR_PAUSE = 31  # Energy-Charts tillåter ca två anrop per minut
+
+
+def parse_nuclear(payload: dict) -> pd.Series:
+    """Energy-Charts public_power (v1 eller v2) -> kärnkraft i MW per dygn (svenskt datum).
+
+    Dygn där mer än en tiondel av värdena saknas tas inte med, så att ett
+    halvfärdigt dygn inte ser ut som ett kärnkraftsstopp.
+    """
+    if "unix_seconds" in payload:  # v1: kolumner
+        t = pd.to_datetime(payload["unix_seconds"], unit="s", utc=True)
+        vals = next((pt["data"] for pt in payload.get("production_types", [])
+                     if "nuclear" in str(pt.get("name", "")).lower()), None)
+    else:  # v2: en post per tidpunkt
+        ids = [s["id"] for s in payload.get("series", []) if "nuclear" in str(s.get("id", "")).lower()]
+        rows = payload.get("data", [])
+        t = pd.to_datetime([r["timestamp"] for r in rows], utc=True)
+        vals = [r["values"].get(ids[0]) for r in rows] if ids else None
+    if vals is None or len(t) == 0:
+        return pd.Series(dtype=float, name="nuclear_mw")
+    s = pd.Series(vals, index=t.tz_convert(TZ), dtype=float).sort_index()
+    step = pd.Series(s.index).diff().median()
+    expected = pd.Timedelta(days=1) / step if pd.notna(step) and step > pd.Timedelta(0) else 24
+    days = s.index.date
+    mean = s.groupby(days).mean()
+    count = s.notna().groupby(days).sum()
+    out = mean[count >= 0.9 * expected].dropna()
+    out.index.name = "date"
+    return out.rename("nuclear_mw")
+
+
+def fetch_nuclear(start: dt.date, end: dt.date) -> pd.Series:
+    r = _get(NUCLEAR_URL, {"country": "se", "start": start.isoformat(), "end": end.isoformat()})
+    return parse_nuclear(r.json()) if r is not None else pd.Series(dtype=float, name="nuclear_mw")
+
+
+def load_nuclear(path: Path) -> pd.Series:
+    df = pd.read_csv(path)
+    df["date"] = pd.to_datetime(df["date"]).dt.date
+    return df.set_index("date")["nuclear_mw"]
+
+
+def update_nuclear(path: Path, today: dt.date | None = None) -> pd.Series:
+    """Svensk kärnkraftsproduktion per dygn. Hämtar bara dygn som saknas, i block om ett år."""
+    today = today or dt.date.today()
+    have = load_nuclear(path) if path.exists() else pd.Series(dtype=float, name="nuclear_mw")
+    start = NUCLEAR_START
+    if len(have):
+        start = max(have.index) - dt.timedelta(days=2)  # de sista dygnen kan ha kompletterats
+    parts = [have]
+    first = True
+    while start <= today:
+        stop = min(start + dt.timedelta(days=364), today)
+        if not first:
+            time.sleep(NUCLEAR_PAUSE)
+        first = False
+        parts.append(fetch_nuclear(start, stop + dt.timedelta(days=1)))
+        start = stop + dt.timedelta(days=1)
+    out = pd.concat(parts)
+    out = out[~out.index.duplicated(keep="last")].sort_index()
+    out = out[[d < today for d in out.index]]  # dagens dygn är inte komplett
+    out.index.name = "date"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out.round(0).to_csv(path)
+    return out
+
+
+# ---------------------------------------------------------------- vattenmagasin
+
+HYDRO_URL = "https://biapi.nve.no/magasinstatistikk/api/Magasinstatistikk"
+
+
+def parse_hydro(data: list[dict], median: list[dict]) -> pd.DataFrame:
+    """NVE:s magasinstatistikk för hela Norge -> en rad per vecka.
+
+    Kolumner: iso_year, iso_week, fill (fyllnadsgrad 0-1) och median (medianen
+    för samma vecka de senaste tjugo åren).
+    """
+    rows = [r for r in data if r.get("omrType") == "NO"]
+    df = pd.DataFrame(rows)[["iso_aar", "iso_uke", "fyllingsgrad"]]
+    df.columns = ["iso_year", "iso_week", "fill"]
+    med = pd.DataFrame([r for r in median if r.get("omrType") == "NO"])
+    med = med.groupby("iso_uke")["medianFyllingsGrad"].mean()
+    df["median"] = df["iso_week"].map(med)
+    df = df.dropna(subset=["fill"]).drop_duplicates(["iso_year", "iso_week"], keep="last")
+    return df.sort_values(["iso_year", "iso_week"]).reset_index(drop=True)
+
+
+def fetch_hydro() -> pd.DataFrame:
+    data = _get(f"{HYDRO_URL}/HentOffentligData").json()
+    median = _get(f"{HYDRO_URL}/HentOffentligDataMinMaxMedian").json()
+    return parse_hydro(data, median)
+
+
+def load_hydro(path: Path) -> pd.DataFrame:
+    return pd.read_csv(path)
+
+
+def update_hydro(path: Path) -> pd.DataFrame:
+    """Hela serien är liten, så den hämtas om varje gång och sparas i data/."""
+    df = fetch_hydro()
+    df = df[df["iso_year"] >= 2020]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.round(4).to_csv(path, index=False)
+    return df
+
+
+# ---------------------------------------------------------------- gaspris
+
+GAS_URL = "https://query1.finance.yahoo.com/v8/finance/chart/TTF=F"
+GAS_START = dt.date(2022, 10, 1)
+
+
+def parse_gas(payload: dict) -> pd.Series:
+    """Yahoo Finance chart-API för TTF (nederländsk gas, närmaste månadskontrakt)
+    -> stängningskurs i EUR/MWh per handelsdag."""
+    res = (payload.get("chart", {}).get("result") or [None])[0]
+    if not res or not res.get("timestamp"):
+        return pd.Series(dtype=float, name="gas_eur_mwh")
+    t = pd.to_datetime(res["timestamp"], unit="s", utc=True).tz_convert("Europe/Amsterdam")
+    close = res["indicators"]["quote"][0]["close"]
+    s = pd.Series(close, index=t.date, dtype=float).dropna()
+    s = s[~s.index.duplicated(keep="last")].sort_index()
+    s.index.name = "date"
+    return s.rename("gas_eur_mwh")
+
+
+def fetch_gas(start: dt.date, end: dt.date) -> pd.Series:
+    p1 = int(dt.datetime.combine(start, dt.time()).replace(tzinfo=dt.timezone.utc).timestamp())
+    p2 = int(dt.datetime.combine(end, dt.time()).replace(tzinfo=dt.timezone.utc).timestamp())
+    r = _get(GAS_URL, {"period1": p1, "period2": p2, "interval": "1d"})
+    return parse_gas(r.json()) if r is not None else pd.Series(dtype=float, name="gas_eur_mwh")
+
+
+def load_gas(path: Path) -> pd.Series:
+    df = pd.read_csv(path)
+    df["date"] = pd.to_datetime(df["date"]).dt.date
+    return df.set_index("date")["gas_eur_mwh"]
+
+
+def update_gas(path: Path, today: dt.date | None = None) -> pd.Series:
+    """Gaspris (TTF) per handelsdag. Hela serien är liten och hämtas om varje gång."""
+    today = today or dt.date.today()
+    s = fetch_gas(GAS_START, today + dt.timedelta(days=1))
+    if not len(s):
+        raise RuntimeError("Inga gaspriser i svaret")
+    s = s[[d < today for d in s.index]]  # dagens kurs är inte slutgiltig
+    path.parent.mkdir(parents=True, exist_ok=True)
+    s.round(3).to_csv(path)
+    return s
